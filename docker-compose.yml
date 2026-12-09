@@ -1,0 +1,61 @@
+﻿services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-certifychain}
+      POSTGRES_USER: ${POSTGRES_USER:-certifychain}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-certifychain}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-certifychain} -d ${POSTGRES_DB:-certifychain}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+    env_file:
+      - ./backend/.env
+    environment:
+      DJANGO_DEBUG: "False"
+      DB_ENGINE: postgresql
+      POSTGRES_DB: ${POSTGRES_DB:-certifychain}
+      POSTGRES_USER: ${POSTGRES_USER:-certifychain}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-certifychain}
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
+      DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,backend
+      CORS_ALLOWED_ORIGINS: http://localhost:8080
+      CSRF_TRUSTED_ORIGINS: http://localhost:8080
+      FRONTEND_URL: http://localhost:8080
+      COOKIE_SECURE: "False"
+      WEB3_PROVIDER_URL: ${WEB3_PROVIDER_URL_DOCKER:-http://host.docker.internal:8545}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,urllib.error,sys; exec('try:\\n urllib.request.urlopen(\\\"http://localhost:8000/api/health/\\\", timeout=5)\\n sys.exit(0)\\nexcept urllib.error.HTTPError as e:\\n sys.exit(0 if e.code < 500 else 1)\\nexcept Exception:\\n sys.exit(1)')\""]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 40s
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_BASE_URL: /api
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "8080:80"
+
+volumes:
+  postgres_data:
