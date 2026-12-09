@@ -68,7 +68,7 @@ export function AuditPage() {
 
     setLoading(true)
     api
-      .get<Paginated<AuditLog>>(`/audit-logs/${params.toString()}`)
+      .get<Paginated<AuditLog>>(`/audit-logs/?${params.toString()}`)
       .then((response) => {
         if (active) {
           setData(response)

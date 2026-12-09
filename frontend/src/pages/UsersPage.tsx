@@ -93,7 +93,7 @@ export function UsersPage() {
 
     setLoading(true)
     api
-      .get<Paginated<User>>(`/users/${params.toString()}`)
+      .get<Paginated<User>>(`/users/?${params.toString()}`)
       .then((response) => {
         if (active) {
           setData(response)
@@ -116,7 +116,7 @@ export function UsersPage() {
     let active = true
     setOrganizationsLoading(true)
     api
-      .get<Paginated<Organization>>('/organizations/page_size=100')
+      .get<Paginated<Organization>>('/organizations/?page_size=100')
       .then((response) => {
         if (active) setOrganizations(response.results)
       })

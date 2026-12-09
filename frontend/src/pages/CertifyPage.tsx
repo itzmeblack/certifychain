@@ -45,7 +45,7 @@ export function CertifyPage() {
     let active = true
     setStudentsLoading(true)
     api
-      .get<Paginated<User>>('/users/role=STUDENT&is_active=true&page_size=100')
+      .get<Paginated<User>>('/users/?role=STUDENT&is_active=true&page_size=100')
       .then((data) => {
         if (active) {
           setStudents(data.results)

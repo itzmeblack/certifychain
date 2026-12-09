@@ -33,7 +33,7 @@ export function DocumentsPage() {
 
     setLoading(true)
     api
-      .get<Paginated<DocumentListItem>>(`/documents/${params.toString()}`)
+      .get<Paginated<DocumentListItem>>(`/documents/?${params.toString()}`)
       .then((response) => {
         if (active) {
           setData(response)

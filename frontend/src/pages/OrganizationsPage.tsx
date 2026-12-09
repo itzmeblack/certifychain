@@ -68,7 +68,7 @@ export function OrganizationsPage() {
 
     setLoading(true)
     api
-      .get<Paginated<Organization>>(`/organizations/${params.toString()}`)
+      .get<Paginated<Organization>>(`/organizations/?${params.toString()}`)
       .then((response) => {
         if (active) {
           setData(response)

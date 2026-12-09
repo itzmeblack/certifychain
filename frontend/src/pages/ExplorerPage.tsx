@@ -35,7 +35,7 @@ export function ExplorerPage() {
 
     setLoading(true)
     api
-      .get<Paginated<Transaction>>(`/transactions/${params.toString()}`)
+      .get<Paginated<Transaction>>(`/transactions/?${params.toString()}`)
       .then((response) => {
         if (active) {
           setData(response)
