@@ -40,7 +40,8 @@
     ports:
       - "8000:8000"
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request,urllib.error,sys; exec('try:\\n urllib.request.urlopen(\\\"http://localhost:8000/api/health/\\\", timeout=5)\\n sys.exit(0)\\nexcept urllib.error.HTTPError as e:\\n sys.exit(0 if e.code < 500 else 1)\\nexcept Exception:\\n sys.exit(1)')\""]
+      # Liveness check: backend process responds. Readiness/blockchain consistency is exposed by /api/health/ (and /api/health/ready/).
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; urllib.request.urlopen('http://localhost:8000/api/health/live/', timeout=5); sys.exit(0)\""]
       interval: 10s
       timeout: 10s
       retries: 10

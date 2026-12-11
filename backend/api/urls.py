@@ -18,6 +18,8 @@ urlpatterns = [
     path("auth/profile/", views.profile_view, name="auth-profile"),
     path("auth/change-password/", views.change_password_view, name="auth-change-password"),
     path("health/", views.health_view, name="health"),
+    path("health/live/", views.health_live_view, name="health-live"),
+    path("health/ready/", views.health_view, name="health-ready"),
     path("dashboard/stats/", views.dashboard_stats_view, name="dashboard-stats"),
     path("verify/", views.verify_view, name="public-verify"),
     path(

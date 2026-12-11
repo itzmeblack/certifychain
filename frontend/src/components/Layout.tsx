@@ -21,7 +21,7 @@ import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-do
 import { useAuth } from '../lib/auth'
 import { roleHome, ROLE_LABELS } from '../lib/format'
 import { useTheme } from '../lib/theme'
-import type { Role } from '../lib/types'
+import type { HealthResponse, Role } from '../lib/types'
 import { Spinner } from './Spinner'
 
 interface NavItem {
@@ -78,10 +78,31 @@ export function Layout() {
   const location = useLocation()
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
+  const [serviceHealth, setServiceHealth] = useState<HealthResponse | null>(null)
 
   useEffect(() => {
     setSidebarOpen(false)
   }, [location.pathname])
+
+  useEffect(() => {
+    let active = true
+    const load = () => {
+      fetch('/api/health/', { credentials: 'include', headers: { Accept: 'application/json' } })
+        .then(async (response) => (await response.json()) as HealthResponse)
+        .then((data) => {
+          if (active) setServiceHealth(data)
+        })
+        .catch(() => {
+          if (active) setServiceHealth(null)
+        })
+    }
+    load()
+    const id = window.setInterval(load, 30000)
+    return () => {
+      active = false
+      window.clearInterval(id)
+    }
+  }, [])
 
   const currentItem = [...allItems]
     .sort((a, b) => b.to.length ?? a.to.length)
@@ -245,6 +266,20 @@ export function Layout() {
         </header>
 
         <main className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
+          {serviceHealth && serviceHealth.status !== 'ok' ? (
+            <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-100">
+              <p className="font-semibold">Service dégradé — certaines actions blockchain peuvent être indisponibles.</p>
+              {serviceHealth.warnings?.length ? (
+                <ul className="mt-1 list-disc space-y-1 pl-5 text-xs">
+                  {serviceHealth.warnings.map((warning) => (
+                    <li key={warning}>{warning}</li>
+                  ))}
+                </ul>
+              ) : serviceHealth.blockchain?.error ? (
+                <p className="mt-1 text-xs">{serviceHealth.blockchain.error}</p>
+              ) : null}
+            </div>
+          ) : null}
           <Outlet />
         </main>
       </div>

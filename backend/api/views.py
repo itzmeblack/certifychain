@@ -270,9 +270,7 @@ def change_password_view(request):
 # ---------------------------------------------------------------------------
 
 
-@api_view(["GET"])
-@permission_classes([AllowAny])
-def health_view(request):
+def _health_payload():
     database_ok = True
     database_error = None
     try:
@@ -334,6 +332,8 @@ def health_view(request):
     overall_ok = database_ok and blockchain_ok and not stale_chain_state
     payload = {
         "status": "ok" if overall_ok else "degraded",
+        "live": True,
+        "ready": overall_ok,
         "database": database_ok,
         "database_ok": database_ok,
         "database_error": database_error,
@@ -341,7 +341,34 @@ def health_view(request):
         "warnings": warnings,
         "timestamp": timezone.now(),
     }
+    return payload, overall_ok
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def health_view(request):
+    payload, overall_ok = _health_payload()
     return Response(payload, status=status.HTTP_200_OK if overall_ok else status.HTTP_503_SERVICE_UNAVAILABLE)
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def health_live_view(request):
+    # Liveness: process is responding. DB status is reported but does not block container liveness.
+    database_ok = True
+    try:
+        connection.ensure_connection()
+    except Exception:
+        database_ok = False
+    return Response(
+        {
+            "status": "ok" if database_ok else "degraded",
+            "live": True,
+            "database_ok": database_ok,
+            "timestamp": timezone.now(),
+        },
+        status=status.HTTP_200_OK,
+    )
 
 
 @api_view(["GET"])

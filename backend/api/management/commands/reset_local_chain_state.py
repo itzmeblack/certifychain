@@ -59,12 +59,33 @@ class Command(BaseCommand):
             except chain.BlockchainError as exc:
                 self.stdout.write(self.style.WARNING(f"skip tx={tx.tx_hash}: cannot read chain record ({exc})"))
                 continue
+
+            receipt_ok = None
+            receipt_reason = None
+            if tx.tx_hash:
+                try:
+                    receipt = chain.get_transaction_receipt(tx.tx_hash)
+                    if receipt is None:
+                        receipt_ok = False
+                        receipt_reason = "receipt not found on current chain"
+                    else:
+                        receipt_ok = int(receipt.get("status", 0)) == 1
+                        receipt_reason = f"receipt_status={receipt.get('status')} block={receipt.get('block_number')}"
+                        if receipt_ok and max_block is not None and receipt.get("block_number") is not None:
+                            # On a restarted local chain, a receipt/block may be missing; block_number from old chain is meaningless.
+                            pass
+                except chain.BlockchainError as exc:
+                    receipt_ok = False
+                    receipt_reason = f"receipt lookup failed ({exc})"
+
             if not record.exists:
-                missing.append((tx, doc))
+                missing.append((tx, doc, receipt_ok, receipt_reason))
 
         self.stdout.write(f"missing_onchain_records={len(missing)} (checked {min(qs.count(), limit)})")
-        for tx, doc in missing[:20]:
-            self.stdout.write(f" - {doc.reference} tx={tx.tx_hash[:16]}... doc_status={doc.status}")
+        for tx, doc, receipt_ok, receipt_reason in missing[:20]:
+            self.stdout.write(
+                f" - {doc.reference} tx={(tx.tx_hash or '')[:16]}... doc_status={doc.status} receipt_ok={receipt_ok} ({receipt_reason})"
+            )
 
         if not mark_stale:
             self.stdout.write(self.style.WARNING("Dry-run only. No changes applied. Re-run with --mark-stale --apply to mark stale CONFIRMED records as FAILED when on-chain proof is missing."))
@@ -82,12 +103,26 @@ class Command(BaseCommand):
                 "Proceeding only because --mark-stale --apply was explicitly requested."
             ))
 
+        # Safety: only mark records that are missing on-chain AND whose tx receipt is missing/failed on the current chain.
+        markable = [(tx, doc, receipt_ok, receipt_reason) for tx, doc, receipt_ok, receipt_reason in missing if receipt_ok is not True]
+        skipped = len(missing) - len(markable)
+        if skipped:
+            self.stdout.write(self.style.WARNING(
+                f"Skipping {skipped} record(s) because a tx receipt still exists on current chain; manual review required."
+            ))
+        if not markable:
+            self.stdout.write(self.style.WARNING("No safe-to-mark stale records after receipt verification. No changes applied."))
+            return
+
         now = timezone.now()
         changed = 0
         with transaction.atomic():
-            for tx, doc in missing:
+            for tx, doc, _receipt_ok, receipt_reason in markable:
                 tx.status = Transaction.Status.FAILED
-                tx.error_message = "Local chain reset detected: on-chain record missing. Re-certify after redeploy."
+                tx.error_message = (
+                    "Local chain reset detected: on-chain record/receipt missing on current chain. Re-certify after redeploy. "
+                    f"({receipt_reason})"
+                )
                 tx.confirmed_at = None
                 tx.save(update_fields=["status", "error_message", "confirmed_at", "updated_at"])
                 doc.status = Document.Status.FAILED

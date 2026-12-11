@@ -589,3 +589,82 @@ class HealthTests(BaseAPITestCase):
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.data["status"], "degraded")
         self.assertFalse(response.data["blockchain"]["contract_available"])
+
+    def test_health_live_reports_liveness_even_when_not_ready(self):
+        # liveness should return 200 (process/db reachable) even if readiness would be degraded; we mock DB check by normal test DB.
+        response = self.client.get("/api/health/live/")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["live"])
+from django.core.management import call_command
+from django.utils import timezone
+from io import StringIO
+
+
+class ResetLocalChainStateCommandTests(BaseAPITestCase):
+    def _confirmed_doc(self, reference="CERT-STALE-1", tx_hash="0x" + "b" * 64, block=10, sha="c" * 64):
+        doc = Document.objects.create(
+            title="Stale doc",
+            document_type=Document.DocumentType.DIPLOME,
+            sha256_hash=sha,
+            reference=reference,
+            issuer=self.issuer,
+            created_by=self.issuer,
+            organization=self.organization,
+            holder_name="Old",
+            holder=self.student,
+            status=Document.Status.ACTIVE,
+            issued_at=timezone.now(),
+        )
+        Transaction.objects.create(
+            document=doc,
+            action=Transaction.Action.CERTIFY,
+            tx_hash=tx_hash,
+            network="Hardhat local",
+            chain_id=31337,
+            status=Transaction.Status.CONFIRMED,
+            block_number=block,
+            from_address="0x" + "1" * 40,
+            confirmed_at=timezone.now(),
+        )
+        return doc
+
+    @patch("api.management.commands.reset_local_chain_state.chain.check_connection")
+    @patch("api.management.commands.reset_local_chain_state.chain.get_chain_record")
+    @patch("api.management.commands.reset_local_chain_state.chain.get_transaction_receipt")
+    def test_dry_run_does_not_mutate(self, mock_receipt, mock_record, mock_conn):
+        doc = self._confirmed_doc()
+        mock_conn.return_value = {"connected": True, "contract_available": True, "block_number": 2, "error": None}
+        mock_record.return_value = chain.ChainRecord(False, "0x" + "0" * 40, 0, False, 0)
+        mock_receipt.return_value = None
+        out = StringIO()
+        call_command("reset_local_chain_state", "--mark-stale", stdout=out)
+        doc.refresh_from_db()
+        tx = doc.transactions.get()
+        self.assertEqual(doc.status, Document.Status.ACTIVE)
+        self.assertEqual(tx.status, Transaction.Status.CONFIRMED)
+        self.assertIn("Dry-run", out.getvalue())
+
+    @patch("api.management.commands.reset_local_chain_state.chain.check_connection")
+    @patch("api.management.commands.reset_local_chain_state.chain.get_chain_record")
+    @patch("api.management.commands.reset_local_chain_state.chain.get_transaction_receipt")
+    def test_apply_marks_only_when_record_and_receipt_missing(self, mock_receipt, mock_record, mock_conn):
+        stale = self._confirmed_doc(reference="CERT-STALE-APPLY", tx_hash="0x" + "d" * 64, block=10, sha="c" * 64)
+        safe = self._confirmed_doc(reference="CERT-SAFE", tx_hash="0x" + "e" * 64, block=10, sha="d" * 64)
+        mock_conn.return_value = {"connected": True, "contract_available": True, "block_number": 2, "error": None}
+        mock_record.return_value = chain.ChainRecord(False, "0x" + "0" * 40, 0, False, 0)
+        def receipt_side_effect(tx_hash):
+            if tx_hash == "0x" + "d" * 64:
+                return None
+            return {"status": 1, "block_number": 10, "from": "0x" + "1" * 40}
+        mock_receipt.side_effect = receipt_side_effect
+        out = StringIO()
+        call_command("reset_local_chain_state", "--mark-stale", "--apply", stdout=out)
+        stale.refresh_from_db(); safe.refresh_from_db()
+        stale_tx = stale.transactions.get(); safe_tx = safe.transactions.get()
+        self.assertEqual(stale.status, Document.Status.FAILED)
+        self.assertEqual(stale_tx.status, Transaction.Status.FAILED)
+        self.assertIsNone(stale.issued_at)
+        self.assertIn("Local chain reset detected", stale_tx.error_message)
+        self.assertEqual(safe.status, Document.Status.ACTIVE)
+        self.assertEqual(safe_tx.status, Transaction.Status.CONFIRMED)
+        self.assertIn("Marked 1", out.getvalue())
