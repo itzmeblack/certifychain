@@ -553,6 +553,7 @@ class HealthTests(BaseAPITestCase):
                 "contract_configured": True,
                 "contract_deployed": True,
                 "contract_available": True,
+                "issuer_authorized": True,
                 "error": None,
             },
         ):
@@ -589,6 +590,64 @@ class HealthTests(BaseAPITestCase):
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.data["status"], "degraded")
         self.assertFalse(response.data["blockchain"]["contract_available"])
+
+    @override_settings(CONTRACT_ADDRESS="private configuration value")
+    def test_health_does_not_return_dependency_exception_details(self):
+        private_detail = "private database or RPC configuration"
+        with (
+            patch("api.views.connection.ensure_connection", side_effect=RuntimeError(private_detail)),
+            patch("api.views.chain.check_connection", side_effect=RuntimeError(private_detail)),
+        ):
+            response = self.client.get("/api/health/ready/")
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn(private_detail, response.content.decode())
+        self.assertFalse(response.data["database_ok"])
+        self.assertEqual(response.data["blockchain"]["contract_address"], "")
+
+    @override_settings(WEB3_CHAIN_ID=31337)
+    def test_wrong_chain_is_rejected_before_inspecting_contract(self):
+        with patch("api.services.blockchain._web3") as web3:
+            web3.return_value.eth.chain_id = 11155111
+            web3.return_value.eth.block_number = 10
+            response = self.client.get("/api/health/ready/")
+        self.assertEqual(response.status_code, 503)
+        self.assertFalse(response.data["blockchain"]["chain_matches"])
+        web3.return_value.eth.get_code.assert_not_called()
+
+    @override_settings(
+        WEB3_CHAIN_ID=31337,
+        CONTRACT_ADDRESS=ISSUER_ADDRESS,
+    )
+    def test_unrelated_contract_bytecode_is_not_ready(self):
+        with patch("api.services.blockchain._web3") as web3:
+            eth = web3.return_value.eth
+            eth.chain_id = 31337
+            eth.block_number = 10
+            eth.get_code.return_value = b"\x01"
+            eth.contract.return_value.functions.verifyDocument.return_value.call.side_effect = RuntimeError(
+                "private RPC diagnostics"
+            )
+            response = self.client.get("/api/health/ready/")
+        self.assertEqual(response.status_code, 503)
+        self.assertTrue(response.data["blockchain"]["contract_deployed"])
+        self.assertFalse(response.data["blockchain"]["contract_available"])
+        self.assertNotIn("private RPC diagnostics", response.content.decode())
+
+    @override_settings(WEB3_CHAIN_ID=31337, CONTRACT_ADDRESS=ISSUER_ADDRESS)
+    def test_registry_can_be_read_but_is_not_ready_without_authorized_signer(self):
+        with (
+            patch("api.services.blockchain._web3") as web3,
+            patch("api.services.blockchain.current_issuer_address", return_value=ISSUER_ADDRESS),
+        ):
+            eth = web3.return_value.eth
+            eth.chain_id = 31337
+            eth.block_number = 10
+            eth.get_code.return_value = b"\x01"
+            eth.contract.return_value.functions.isIssuerAuthorized.return_value.call.return_value = False
+            response = self.client.get("/api/health/ready/")
+        self.assertEqual(response.status_code, 503)
+        self.assertTrue(response.data["blockchain"]["contract_available"])
+        self.assertFalse(response.data["blockchain"]["issuer_authorized"])
 
     def test_health_live_reports_liveness_even_when_not_ready(self):
         # liveness should return 200 (process/db reachable) even if readiness would be degraded; we mock DB check by normal test DB.

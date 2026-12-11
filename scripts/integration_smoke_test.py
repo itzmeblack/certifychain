@@ -6,9 +6,9 @@ Usage:
 Requires the Django server on http://127.0.0.1:8000 and the local Hardhat node
 with the registry deployed. Uses only the Python standard library.
 
-This script creates a UNIQUE temporary PDF copy for each run to avoid collisions
-with existing demo data. It writes only temporary files and creates additive demo
-records in the running local database/blockchain.
+Use rehearse_local.py for a disposable database and chain. Running this smoke
+script directly creates additive demo records in the local database and chain
+served by the existing Django process.
 """
 
 from __future__ import annotations
@@ -93,79 +93,78 @@ class Session:
         return status, json.loads(raw or b"{}")
 
 
-def show(label: str, status: int, payload):
-    print(f"\n=== {label} (HTTP {status}) ===")
-    print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
+def expect(label: str, http_status: int, payload: dict, expected_http: int, **fields):
+    actual = {key: payload.get(key) for key in fields}
+    print(f"{label}: HTTP {http_status}; {actual}" if fields else f"{label}: HTTP {http_status}")
+    if http_status != expected_http or actual != fields:
+        raise SystemExit(f"{label} did not match the expected result.")
 
 
-def make_unique_pdf_copy(src: Path, suffix: str) -> Path:
-    tmp = Path(tempfile.gettempdir()) / f"certifychain_smoke_{suffix}.pdf"
-    data = src.read_bytes()
-    # Append a unique PDF comment so hash differs but file remains a valid PDF for our validator.
-    data += b"\n% certifychain-smoke-" + suffix.encode() + b"\n"
-    tmp.write_bytes(data)
-    return tmp
+def login(session: Session, email: str, password: str, role: str):
+    status, payload = session.get_json("/api/auth/csrf/")
+    expect("CSRF bootstrap", status, payload, 200)
+    session.csrf = payload["csrfToken"]
+    status, payload = session.post_json("/api/auth/login/", {"email": email, "password": password})
+    expect(f"{role} login", status, payload.get("user") or {}, 200, role=role)
+    session.csrf = payload["csrfToken"]
+    status, payload = session.get_json("/api/auth/session/")
+    expect(f"{role} session", status, payload, 200, authenticated=True)
 
 
 def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="certifychain-pdfs-") as directory:
+        return run_workflow(Path(directory))
+
+
+def run_workflow(directory: Path) -> int:
     run_id = secrets.token_hex(4)
-    original = make_unique_pdf_copy(ORIGINAL, f"{run_id}-original")
-    modified = make_unique_pdf_copy(ORIGINAL, f"{run_id}-modified")
-    # Make modified content different from original.
-    modified.write_bytes(modified.read_bytes() + b"% modified\n")
+    original = directory / "original.pdf"
+    original.write_bytes(ORIGINAL.read_bytes() + f"\n% fictional demo {run_id}\n".encode())
+    modified = directory / "modified.pdf"
+    modified.write_bytes(original.read_bytes() + b"% modified copy\n")
+    unregistered = directory / "unregistered.pdf"
+    unregistered.write_bytes(
+        ORIGINAL.with_name("specimen_diplome_modifie.pdf").read_bytes()
+        + f"\n% independent unregistered specimen {run_id}\n".encode()
+    )
 
-    session = Session()
-    status, payload = session.get_json("/api/health/")
-    show("Health", status, payload)
-
-    status, payload = session.get_json("/api/auth/csrf/")
-    session.csrf = payload.get("csrfToken", "")
-    print(f"CSRF cookie acquired: {bool(session.csrf)} (HTTP {status})")
-
-    status, payload = session.post_json("/api/auth/login/", {"email": EMAIL, "password": PASSWORD})
-    show("Login", status, payload)
-    if status != 200:
-        return 1
-    session.csrf = payload.get("csrfToken", session.csrf)
-
+    issuer, student, public = Session(), Session(), Session()
+    status, payload = public.get_json("/api/health/ready/")
+    expect("Readiness", status, payload, 200, ready=True)
+    login(issuer, EMAIL, PASSWORD, "ISSUER")
+    login(student, "etudiant@certifychain.test", "EtudiantDemo2026!", "STUDENT")
     fields = {
-        "title": f"Diplome fictif smoke {run_id}",
+        "title": f"Fictional diploma {run_id}",
         "document_type": "DIPLOME",
         "holder_email": "etudiant@certifychain.test",
     }
-    status, payload = session.post_multipart("/api/documents/", fields, "file", original)
-    show("Certification", status, payload)
-    if status not in {200, 201}:
-        return 1
+    for label, session in [("Anonymous", public), ("Student", student)]:
+        status, payload = session.post_multipart("/api/documents/", fields, "file", original)
+        expect(f"{label} certification denied", status, payload, 403)
 
-    document = payload["document"]
-    reference = document["reference"]
-    document_id = document["id"]
+    status, payload = issuer.post_multipart("/api/documents/", fields, "file", original)
+    document = payload.get("document", {})
+    expect("Certification", status, document, 201, status="ACTIVE")
+    reference, document_id = document["reference"], document["id"]
 
-    status, payload = session.post_multipart("/api/verify/", {}, "file", original)
-    show("Verify original PDF", status, payload)
+    for path, verdict in [(original, "CERTIFIE_ACTIF"), (modified, "NON_RECONNU"),
+                          (unregistered, "NON_RECONNU")]:
+        status, payload = public.post_multipart("/api/verify/", {}, "file", path)
+        expect(path.name, status, payload, 200, status=verdict, chain_verified=True)
 
-    status, payload = session.post_multipart("/api/verify/", {}, "file", modified)
-    show("Verify modified PDF", status, payload)
+    status, payload = public.get_json(f"/api/certificates/{reference}/")
+    expect("Public reference lookup", status, payload, 200, status="CERTIFIE_ACTIF", chain_verified=True)
 
-    status, payload = session.get_json(f"/api/certificates/{reference}/")
-    show("Reference lookup", status, payload)
+    revoke_path = f"/api/documents/{document_id}/revoke/"
+    status, payload = student.post_json(revoke_path, {"reason": "Unauthorized rehearsal attempt"})
+    expect("Student revocation denied", status, payload, 403)
+    status, payload = issuer.post_json(revoke_path, {"reason": "Fictional rehearsal"})
+    expect("Revocation", status, payload.get("document") or {}, 200, status="REVOKED")
 
-    status, payload = session.post_json(
-        f"/api/documents/{document_id}/revoke/",
-        {"reason": f"Test integration revoke {run_id}"},
-    )
-    show("Revocation", status, payload)
-    if status not in {200, 201}:
-        return 1
-
-    status, payload = session.post_multipart("/api/verify/", {}, "file", original)
-    show("Verify after revocation", status, payload)
-    if payload.get("status") != "REVOQUE":
-        print("Expected REVOQUE after revocation.")
-        return 1
-
-    print("\nSmoke test completed successfully.")
+    status, payload = public.post_multipart("/api/verify/", {}, "file", original)
+    expect("Original after revocation", status, payload, 200, status="REVOQUE", chain_verified=True)
+    status, payload = public.get_json("/api/health/ready/")
+    expect("Readiness after revocation", status, payload, 200, ready=True)
     return 0
 
 

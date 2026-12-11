@@ -75,6 +75,7 @@ def _contract(w3: Web3):
         raise BlockchainNotConfigured("CONTRACT_ADDRESS n'est pas configurAc.")
     if not Web3.is_address(settings.CONTRACT_ADDRESS):
         raise BlockchainNotConfigured("CONTRACT_ADDRESS est invalide.")
+    _require_expected_chain(w3)
     return w3.eth.contract(
         address=Web3.to_checksum_address(settings.CONTRACT_ADDRESS),
         abi=REGISTRY_ABI,
@@ -89,6 +90,16 @@ def _require_connected(w3: Web3) -> None:
         raise
     except Exception as exc:
         raise BlockchainUnavailable("Le noeud blockchain est injoignable.") from exc
+
+
+def _require_expected_chain(w3: Web3) -> int:
+    try:
+        chain_id = int(w3.eth.chain_id)
+    except Exception as exc:
+        raise BlockchainUnavailable("RPC network could not be identified.") from exc
+    if chain_id != settings.WEB3_CHAIN_ID:
+        raise BlockchainUnavailable("RPC network does not match the configured chain ID.")
+    return chain_id
 
 
 def _private_key(setting_name: str, label: str) -> str:
@@ -106,28 +117,46 @@ def check_connection() -> dict:
     w3 = _web3()
     _require_connected(w3)
     contract_configured = bool(settings.CONTRACT_ADDRESS and Web3.is_address(settings.CONTRACT_ADDRESS))
+    chain_id = int(w3.eth.chain_id)
+    chain_matches = chain_id == settings.WEB3_CHAIN_ID
     contract_deployed = False
-    contract_error = None
-    if contract_configured:
-        try:
-            code = w3.eth.get_code(Web3.to_checksum_address(settings.CONTRACT_ADDRESS))
-            contract_deployed = len(code) > 0
-            if not contract_deployed:
-                contract_error = "No contract bytecode found at configured address."
-        except Exception as exc:
-            contract_error = f"Unable to inspect contract deployment: {exc}"
+    contract_available = False
+    issuer_authorized = False
+    if not chain_matches:
+        contract_error = "RPC network does not match the configured chain ID."
+    elif not contract_configured:
+        contract_error = "Registry contract address is missing or invalid."
     else:
-        contract_error = "CONTRACT_ADDRESS is not configured."
+        contract_error = None
+        try:
+            address = Web3.to_checksum_address(settings.CONTRACT_ADDRESS)
+            contract_deployed = bool(w3.eth.get_code(address))
+            if contract_deployed:
+                registry = _contract(w3)
+                registry.functions.verifyDocument(bytes(32)).call()
+                issuer = current_issuer_address()
+                issuer_authorized = bool(
+                    issuer and registry.functions.isIssuerAuthorized(issuer).call()
+                )
+                contract_available = True
+                if not issuer_authorized:
+                    contract_error = "The configured issuer cannot sign for this registry."
+            else:
+                contract_error = "No contract bytecode found at configured address."
+        except Exception:
+            contract_error = "Registry contract could not be validated."
 
     return {
         "connected": True,
         "network": settings.BLOCKCHAIN_NETWORK_NAME,
-        "chain_id": int(w3.eth.chain_id),
+        "chain_id": chain_id,
+        "chain_matches": chain_matches,
         "block_number": int(w3.eth.block_number),
-        "contract_address": settings.CONTRACT_ADDRESS,
+        "contract_address": settings.CONTRACT_ADDRESS if contract_configured else "",
         "contract_configured": contract_configured,
         "contract_deployed": contract_deployed,
-        "contract_available": contract_configured and contract_deployed,
+        "contract_available": contract_available,
+        "issuer_authorized": issuer_authorized,
         "error": contract_error,
     }
 
@@ -172,6 +201,7 @@ def _sign_and_send(fn, private_key: str) -> tuple[str, str]:
     w3 = _web3()
     _require_connected(w3)
 
+    chain_id = _require_expected_chain(w3)
     account = Account.from_key(private_key)
     sender = account.address
 
@@ -189,7 +219,7 @@ def _sign_and_send(fn, private_key: str) -> tuple[str, str]:
         {
             "from": sender,
             "nonce": w3.eth.get_transaction_count(sender, "pending"),
-            "chainId": w3.eth.chain_id,
+            "chainId": chain_id,
             "gas": int(gas_estimate * 1.25),
             "gasPrice": w3.eth.gas_price,
         }

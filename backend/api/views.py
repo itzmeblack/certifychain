@@ -271,72 +271,66 @@ def change_password_view(request):
 
 
 def _health_payload():
-    database_ok = True
-    database_error = None
     try:
         connection.ensure_connection()
-    except Exception as exc:
+        database_ok = True
+    except Exception:
         database_ok = False
-        database_error = str(exc)
 
+    contract_configured = bool(settings.CONTRACT_ADDRESS and chain.Web3.is_address(settings.CONTRACT_ADDRESS))
     blockchain = {
         "connected": False,
         "network": settings.BLOCKCHAIN_NETWORK_NAME,
         "chain_id": settings.WEB3_CHAIN_ID,
-        "contract_address": settings.CONTRACT_ADDRESS,
-        "contract_configured": bool(settings.CONTRACT_ADDRESS and chain.Web3.is_address(settings.CONTRACT_ADDRESS)),
+        "contract_address": settings.CONTRACT_ADDRESS if contract_configured else "",
+        "contract_configured": contract_configured,
         "contract_deployed": False,
         "contract_available": False,
+        "issuer_authorized": False,
         "error": None,
     }
     try:
         blockchain.update(chain.check_connection())
-    except chain.BlockchainError as exc:
-        blockchain["error"] = str(exc)
-    except Exception as exc:
-        blockchain["error"] = f"Unexpected blockchain health error: {exc}"
+    except chain.BlockchainNotConfigured:
+        blockchain["error"] = "Blockchain RPC is not configured."
+    except chain.BlockchainUnavailable:
+        blockchain["error"] = "Blockchain RPC is unavailable."
+    except Exception:
+        blockchain["error"] = "Blockchain readiness check failed."
 
-    blockchain_ok = (
-        blockchain.get("connected") is True
-        and blockchain.get("contract_configured") is True
-        and blockchain.get("contract_deployed") is True
-        and blockchain.get("contract_available") is True
-    )
     warnings: list[str] = []
-    stale_chain_state = False
-    if database_ok:
+    if database_ok and blockchain["contract_available"]:
         try:
-            if blockchain.get("connected") and not blockchain.get("contract_available"):
-                confirmed_txs = Transaction.objects.filter(status=Transaction.Status.CONFIRMED).count()
-                active_docs = Document.objects.filter(status=Document.Status.ACTIVE).count()
-                if confirmed_txs or active_docs:
-                    warnings.append(
-                        "Blockchain contract is unavailable but the database contains confirmed/certified records. "
-                        "This can happen after a local Hardhat restart. Redeploy the contract and reconcile, or use an explicit demo reset command."
-                    )
-            if blockchain.get("connected") and blockchain.get("contract_available"):
-                from django.db.models import Max
+            latest = (
+                Transaction.objects.filter(
+                    status=Transaction.Status.CONFIRMED,
+                    action=Transaction.Action.CERTIFY,
+                    chain_id=blockchain["chain_id"],
+                    block_number__isnull=False,
+                )
+                .order_by("-block_number", "-pk")
+                .values_list("block_number", "document__sha256_hash")
+                .first()
+            )
+            if latest:
+                block_number, sha256_hash = latest
+                if blockchain["block_number"] < block_number:
+                    warnings.append("Blockchain block height is lower than confirmed transaction records in DB.")
+                elif not chain.get_chain_record(sha256_hash).exists:
+                    warnings.append("A recent confirmed certification is missing from the configured registry.")
+        except Exception:
+            warnings.append("Database and blockchain consistency could not be checked.")
 
-                max_block = Transaction.objects.filter(status=Transaction.Status.CONFIRMED).aggregate(
-                    m=Max("block_number")
-                )["m"]
-                chain_block = blockchain.get("block_number")
-                if max_block is not None and chain_block is not None and int(chain_block) < int(max_block):
-                    stale_chain_state = True
-                    warnings.append(
-                        "Blockchain block height is lower than confirmed transaction records in DB. "
-                        "This usually means the local chain was restarted. On-chain records may be missing even if the contract is deployed."
-                    )
-        except Exception as exc:
-            warnings.append(f"Unable to evaluate DB/blockchain consistency: {exc}")
-    overall_ok = database_ok and blockchain_ok and not stale_chain_state
+    overall_ok = (
+        database_ok and blockchain["contract_available"] and blockchain["issuer_authorized"] and not warnings
+    )
     payload = {
         "status": "ok" if overall_ok else "degraded",
         "live": True,
         "ready": overall_ok,
         "database": database_ok,
         "database_ok": database_ok,
-        "database_error": database_error,
+        "database_error": None if database_ok else "Database connection is unavailable.",
         "blockchain": blockchain,
         "warnings": warnings,
         "timestamp": timezone.now(),

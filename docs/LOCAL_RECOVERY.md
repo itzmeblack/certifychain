@@ -77,3 +77,16 @@ curl http://localhost:8000/api/health/
 # - Option A: certify a fresh demo document (keeps history)
 # - Option B: explicit stale-mark dry-run, then --apply after review
 ```
+
+## Repeatable isolated rehearsal
+
+From the repository root on Windows, with the backend virtual environment and Node dependencies already installed:
+
+```powershell
+Push-Location blockchain
+npm.cmd run compile
+Pop-Location
+.\backend\.venv\Scripts\python.exe -B scripts/rehearse_local.py
+```
+
+The runner uses temporary loopback ports, one Hardhat process, a temporary SQLite database, and temporary signers with local-only balances. The HTTP workflow asserts session login, authorization refusals, PDF verdicts and revocation, and checks both confirmed transaction receipts. It shuts down its own node when the run ends. For a browser demonstration that uses an existing local stack, follow the liveness/readiness checks and recovery steps above, and verify the registry against the intended database before using existing records.

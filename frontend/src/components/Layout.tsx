@@ -18,6 +18,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { ApiError, api } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { roleHome, ROLE_LABELS } from '../lib/format'
 import { useTheme } from '../lib/theme'
@@ -78,7 +79,7 @@ export function Layout() {
   const location = useLocation()
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
-  const [serviceHealth, setServiceHealth] = useState<HealthResponse | null>(null)
+  const [serviceHealth, setServiceHealth] = useState<Partial<HealthResponse> | null>(null)
 
   useEffect(() => {
     setSidebarOpen(false)
@@ -87,13 +88,20 @@ export function Layout() {
   useEffect(() => {
     let active = true
     const load = () => {
-      fetch('/api/health/', { credentials: 'include', headers: { Accept: 'application/json' } })
-        .then(async (response) => (await response.json()) as HealthResponse)
+      api.get<HealthResponse>('/health/ready/')
+        .catch((error: unknown) => {
+          if (error instanceof ApiError && error.status === 503 &&
+              error.payload && typeof error.payload === 'object' &&
+              'status' in error.payload && error.payload.status === 'degraded') {
+            return error.payload as HealthResponse
+          }
+          throw error
+        })
         .then((data) => {
           if (active) setServiceHealth(data)
         })
         .catch(() => {
-          if (active) setServiceHealth(null)
+          if (active) setServiceHealth({ status: 'degraded' })
         })
     }
     load()
