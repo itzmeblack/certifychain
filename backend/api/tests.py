@@ -4,11 +4,14 @@ import hashlib
 from datetime import datetime, timezone as dt_timezone
 from unittest.mock import patch
 
+import requests
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
+from eth_account import Account
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.test import APIClient
+from web3.exceptions import ContractLogicError
 
 from api.models import AuditLog, Document, Organization, Transaction, User
 from api.services import blockchain as chain
@@ -727,3 +730,108 @@ class ResetLocalChainStateCommandTests(BaseAPITestCase):
         self.assertEqual(safe.status, Document.Status.ACTIVE)
         self.assertEqual(safe_tx.status, Transaction.Status.CONFIRMED)
         self.assertIn("Marked 1", out.getvalue())
+
+
+class SigningRpcSanitizationTests(BaseAPITestCase):
+    SECRET_URL = "https://eth-sepolia.g.alchemy.com/v2/alchemy-secret-token"
+    TEST_KEY = "0x" + "a" * 64
+    TEST_ADDRESS = Account.from_key(TEST_KEY).address
+
+    def setUp(self):
+        super().setUp()
+        self.organization.signing_address = self.TEST_ADDRESS
+        self.organization.save(update_fields=["signing_address"])
+
+    def _post_pdf(self):
+        self.authenticate(self.issuer)
+        return self.client.post(
+            "/api/documents/",
+            {
+                "file": SimpleUploadedFile("diplome.pdf", PDF_BYTES, content_type="application/pdf"),
+                "title": "Diplôme test",
+                "document_type": Document.DocumentType.DIPLOME,
+                "holder_email": self.student.email,
+            },
+            format="multipart",
+        )
+
+    def _mock_ready_contract(self, web3_mock):
+        web3_mock.return_value.is_connected.return_value = True
+        eth = web3_mock.return_value.eth
+        eth.chain_id = 11155111
+        contract = eth.contract.return_value
+        contract.functions.isIssuerAuthorized.return_value.call.return_value = True
+        contract.functions.verifyDocument.return_value.call.return_value = (
+            False,
+            "0x" + "0" * 40,
+            0,
+            False,
+            0,
+        )
+        return eth, contract.functions.certifyDocument.return_value
+
+    @override_settings(
+        WEB3_PROVIDER_URL=SECRET_URL,
+        WEB3_CHAIN_ID=11155111,
+        CONTRACT_ADDRESS=TEST_ADDRESS,
+        ISSUER_PRIVATE_KEY=TEST_KEY,
+    )
+    def test_transport_error_during_signing_returns_503_without_leaking_rpc_url(self):
+        with patch("api.services.blockchain._web3") as web3:
+            _, certify_fn = self._mock_ready_contract(web3)
+            certify_fn.call.return_value = None
+            certify_fn.estimate_gas.side_effect = requests.exceptions.HTTPError(
+                f"401 Client Error: Unauthorized for url: {self.SECRET_URL}"
+            )
+            response = self._post_pdf()
+
+        self.assertEqual(response.status_code, 503, response.data)
+        body = response.content.decode()
+        self.assertNotIn("alchemy-secret-token", body)
+        self.assertNotIn("https://", body)
+        audit = AuditLog.objects.filter(action="CERTIFY_FAILED").latest("created_at")
+        self.assertNotIn("alchemy-secret-token", str(audit.metadata))
+
+    @override_settings(
+        WEB3_PROVIDER_URL=SECRET_URL,
+        WEB3_CHAIN_ID=11155111,
+        CONTRACT_ADDRESS=TEST_ADDRESS,
+        ISSUER_PRIVATE_KEY=TEST_KEY,
+    )
+    def test_unexpected_rpc_error_during_send_does_not_leak_details(self):
+        secret_detail = f"internal provider error {self.SECRET_URL}"
+        with patch("api.services.blockchain._web3") as web3:
+            eth, certify_fn = self._mock_ready_contract(web3)
+            eth.get_transaction_count.return_value = 1
+            eth.gas_price = 1_000_000_000
+            eth.send_raw_transaction.side_effect = RuntimeError(secret_detail)
+            certify_fn.call.return_value = None
+            certify_fn.estimate_gas.return_value = 100_000
+            certify_fn.build_transaction.return_value = {
+                "from": self.TEST_ADDRESS,
+                "nonce": 1,
+                "chainId": 11155111,
+                "gas": 125_000,
+                "gasPrice": 1_000_000_000,
+            }
+            response = self._post_pdf()
+
+        self.assertEqual(response.status_code, 502, response.data)
+        body = response.content.decode()
+        self.assertNotIn("alchemy-secret-token", body)
+        self.assertNotIn("internal provider error", body)
+        self.assertNotIn("https://", body)
+        audit = AuditLog.objects.filter(action="CERTIFY_FAILED").latest("created_at")
+        self.assertNotIn("alchemy-secret-token", str(audit.metadata))
+
+    @override_settings(
+        WEB3_PROVIDER_URL=SECRET_URL,
+        WEB3_CHAIN_ID=11155111,
+    )
+    def test_clean_revert_message_preserves_revert_reason_and_redacts_urls(self):
+        err = ContractLogicError(f"execution reverted: NotAuthorized via {self.SECRET_URL}")
+        cleaned = chain._clean_revert_message(err)
+        self.assertIn("La blockchain a refuse l'operation", cleaned)
+        self.assertIn("NotAuthorized", cleaned)
+        self.assertNotIn("alchemy-secret-token", cleaned)
+        self.assertNotIn("https://", cleaned)

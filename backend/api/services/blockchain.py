@@ -1,17 +1,36 @@
 ﻿from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 
+import requests
 from django.conf import settings
 from eth_account import Account
 from hexbytes import HexBytes
 from web3 import Web3
-from web3.exceptions import TimeExhausted
+from web3.exceptions import (
+    ContractCustomError,
+    ContractLogicError,
+    ContractPanicError,
+    PersistentConnectionError,
+    ProviderConnectionError,
+    TimeExhausted,
+)
 
 from api.contracts.registry_abi import REGISTRY_ABI
 
 logger = logging.getLogger(__name__)
+
+_TRANSPORT_ERRORS = (
+    ProviderConnectionError,
+    PersistentConnectionError,
+    requests.RequestException,
+    OSError,
+    TimeoutError,
+)
+_REVERT_ERRORS = (ContractLogicError, ContractCustomError, ContractPanicError)
+_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 
 
 class BlockchainError(Exception):
@@ -208,22 +227,25 @@ def _sign_and_send(fn, private_key: str) -> tuple[str, str]:
     try:
         fn.call({"from": sender})
     except Exception as exc:
-        raise BlockchainTransactionError(_clean_revert_message(exc)) from exc
+        _raise_for_tx_step(exc, "Simulation de la transaction impossible sur la blockchain.")
 
     try:
         gas_estimate = fn.estimate_gas({"from": sender})
     except Exception as exc:
-        raise BlockchainTransactionError(_clean_revert_message(exc)) from exc
+        _raise_for_tx_step(exc, "Simulation de la transaction impossible sur la blockchain.")
 
-    tx = fn.build_transaction(
-        {
-            "from": sender,
-            "nonce": w3.eth.get_transaction_count(sender, "pending"),
-            "chainId": chain_id,
-            "gas": int(gas_estimate * 1.25),
-            "gasPrice": w3.eth.gas_price,
-        }
-    )
+    try:
+        tx = fn.build_transaction(
+            {
+                "from": sender,
+                "nonce": w3.eth.get_transaction_count(sender, "pending"),
+                "chainId": chain_id,
+                "gas": int(gas_estimate * 1.25),
+                "gasPrice": w3.eth.gas_price,
+            }
+        )
+    except Exception as exc:
+        _raise_for_tx_step(exc, "Preparation de la transaction impossible sur la blockchain.")
 
     try:
         signed = account.sign_transaction(tx)
@@ -232,7 +254,7 @@ def _sign_and_send(fn, private_key: str) -> tuple[str, str]:
             raw = getattr(signed, "rawTransaction")
         tx_hash = w3.eth.send_raw_transaction(raw)
     except Exception as exc:
-        raise BlockchainTransactionError(f"Envoi de la transaction impossible : {exc}") from exc
+        _raise_for_tx_step(exc, "Envoi de la transaction impossible sur la blockchain.")
 
     return tx_hash.hex(), sender
 
@@ -322,10 +344,40 @@ def remove_issuer(address: str) -> tuple[str, str]:
     )
 
 
+def _sanitize_error_text(text: str) -> str:
+    """Redact RPC URLs and configured secrets before returning error details."""
+    cleaned = text
+    for secret in (
+        getattr(settings, "WEB3_PROVIDER_URL", ""),
+        getattr(settings, "ISSUER_PRIVATE_KEY", ""),
+        getattr(settings, "ADMIN_PRIVATE_KEY", ""),
+    ):
+        if secret:
+            cleaned = cleaned.replace(secret, "[redacted]")
+    cleaned = _URL_RE.sub("[redacted-url]", cleaned)
+    return " ".join(cleaned.split())
+
+
+def _is_revert_error(exc: Exception) -> bool:
+    return isinstance(exc, _REVERT_ERRORS) or "execution reverted" in str(exc).lower()
+
+
+def _raise_for_tx_step(exc: Exception, fallback_message: str) -> None:
+    if isinstance(exc, _TRANSPORT_ERRORS):
+        logger.warning("Blockchain RPC transport error (%s).", type(exc).__name__)
+        raise BlockchainUnavailable("Le noeud blockchain est injoignable.") from exc
+    if _is_revert_error(exc):
+        raise BlockchainTransactionError(_clean_revert_message(exc)) from exc
+    logger.warning("Blockchain transaction step failed (%s).", type(exc).__name__)
+    raise BlockchainTransactionError(fallback_message) from exc
+
+
 def _clean_revert_message(exc: Exception) -> str:
-    message = str(exc)
-    if "execution reverted" in message.lower():
-        return f"La blockchain a refuse l'operation : {message}"
-    return f"Simulation de la transaction impossible : {message}"
+    if _is_revert_error(exc):
+        sanitized = _sanitize_error_text(str(exc))
+        if sanitized:
+            return f"La blockchain a refuse l'operation : {sanitized}"
+        return "La blockchain a refuse l'operation."
+    return "Simulation de la transaction impossible sur la blockchain."
 
 
