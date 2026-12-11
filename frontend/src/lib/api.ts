@@ -69,6 +69,8 @@ export function errorMessage(error: unknown): string {
   return 'An unexpected error occurred.'
 }
 
+const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '/api').replace(/\/$/, '')
+
 function readCookie(name: string): string | null {
   if (typeof document === 'undefined') return null
   const prefix = `${name}=`
@@ -85,7 +87,7 @@ export function setCsrfToken(token: string | null) {
 
 export async function ensureCsrfToken(): Promise<string> {
   if (csrfToken) return csrfToken
-  const response = await fetch('/api/auth/csrf/', {
+  const response = await fetch(`${API_BASE}/auth/csrf/`, {
     credentials: 'include',
     headers: { Accept: 'application/json' },
   })
@@ -110,7 +112,7 @@ export async function apiFetch<T>(path: string, options: RequestInit = {}): Prom
     if (token) headers.set('X-CSRFToken', token)
   }
 
-  const response = await fetch(`/api${path}`, {
+  const response = await fetch(`${API_BASE}${path}`, {
     ...options,
     method,
     headers,
